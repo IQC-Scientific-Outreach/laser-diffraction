@@ -493,8 +493,10 @@
         <p class="side-block-label">Intensity scale</p>
         <div class="seg-switch" id="scale-switch">
           <button data-scale="linear">Linear</button>
+          <button data-scale="perception">Perception</button>
           <button data-scale="log">Log</button>
         </div>
+        <div class="dist-sub">"Linear" shows the intensity (amplitude-squared) of the beam at each point. "Perception" maps intensity using how the eye perceives the brightness of a light source against a dark background, so the pattern looks closer to what you'd really see on a wall in a dim room. "Log" exaggerates faint fringes beyond what the eye could ever see.</div>
         <div class="caliper-readout" style="margin-top:10px;">
           <button class="fwhm-btn" id="rescale-btn">Re-Scale Intensity</button>
           <label class="auto-fwhm-toggle"><input type="checkbox" id="auto-rescale-toggle" checked> Auto</label>
@@ -685,7 +687,12 @@
     viewHalfMm: 32,                // manual zoom level (wall half-range, x-axis), independent of physics
     viewHalfMmY: 1.6,              // manual zoom level (y-axis) — the y-axis is never diffracted by
                                     // the object, only the beam's own shape, so this is a separate scale
-    logScale: false,               // display curve: linear-ish gamma vs log intensity
+    scaleMode: "perception",        // 'linear' | 'perception' | 'log' — how physical intensity maps
+                                     // to displayed brightness (see applyDisplayCurve). Manually
+                                     // choosing one is Advanced-tier only, but the default itself is
+                                     // NOT tier-gated — it just follows viewMode (perception for 2D,
+                                     // linear for 1D) in both tiers; see the View switch's handler
+                                     // and enforceBasicDefaults().
     photonMode: false,             // 'wave' (continuous glow) vs 'photon' (accumulating dots)
     autoFWHM: false,               // if true, every recompute automatically re-fits to the FWHM
     background: "white",           // 'dark' | 'white' — viewing-box background theme
@@ -715,7 +722,15 @@
     viewMode: "2D",                 // '2D' (density plot, default) | '1D' (summed over y, line plot) —
                                     // shared with snapshots, same as zoom/background/etc.
   };
-  const VIEW_MIN_MM = 2, VIEW_MAX_MM = 256;             // x-axis zoom bounds (the +/- buttons double/halve within this range)
+  const VIEW_MIN_MM = 2, VIEW_MAX_MM = 256;             // x-axis zoom bounds
+  // The +/- zoom buttons step through this fixed powers-of-two sequence rather than just
+  // doubling/halving whatever the current half-range happens to be. That distinction only
+  // matters once the half-range has landed somewhere off this grid — e.g. after "Scale to
+  // FWHM" (which deliberately locks to the exact FWHM-derived value, not the nearest step) —
+  // so that zooming afterward snaps back onto the familiar 2/4/8/.../256 sequence instead of
+  // compounding an odd value (Β±11.5mm zooming out landing on Β±16mm, not Β±23mm). See
+  // nextZoomOut/In below.
+  const ZOOM_STEPS = [2,4,8,16,32,64,128,256]; // must span VIEW_MIN_MM..VIEW_MAX_MM exactly
   const VIEW_Y_MIN_MM = 0.05, VIEW_Y_MAX_MM = 32;        // y-axis zoom bounds (only reachable via the FWHM fit — no manual y-zoom UI)
   const DIST_MIN_M = 1e-4, DIST_MAX_M = 10; // L slider works in log space over this range (0 itself is a separate snap value)
   const PHOTON_CAP = 20000; // safety cap on stored photon hits
@@ -1050,11 +1065,27 @@
   // purely cosmetic — it never feeds back into the physics (FWHM, photon sampling, and the
   // readouts all use the untouched linear IxRaw/ratio, never this curve's output).
   function applyDisplayCurve(val){
-    if(state.logScale){
+    if(state.scaleMode === "log"){
       const K = 1e6; // dynamic-range compression so faint fringes stay visible beside a bright peak
       return Math.log10(1 + val*(K-1)) / Math.log10(K);
     }
-    return Math.pow(val, 0.45); // mild gamma boost — linear mode still lifts shadows a bit for visibility
+    if(state.scaleMode === "perception"){
+      // Stevens' power law for the perceived brightness of a self-luminous point source
+      // viewed in the dark (exponent ~1/3) — NOT the CIE 1976 L* lightness formula, despite
+      // both being cube-root-shaped. L* is calibrated for the perceived lightness of a
+      // REFLECTIVE surface under normal room lighting (e.g. a grey print swatch), a
+      // fundamentally different psychophysical task from judging the brightness of a bright
+      // point of light against a dark background — which is exactly this scenario (a laser
+      // spot on a wall, in a dim room, spanning a much wider dynamic range than any printed
+      // page). Using L* here actually UNDER-represents faint fringes next to a bright central
+      // peak relative to real viewing experience — verified numerically against this exact
+      // complaint (a 0.1mm wire's side lobes were less visible under L* than under the plain
+      // "Linear" gamma, which is backwards from what "Perception" is supposed to show).
+      // Stevens' point-source exponent corrects this: it reveals faint detail MORE than
+      // either Linear or the old L*-based curve, matching what's actually visible by eye.
+      return Math.pow(clamp(val, 0, 1), 1/3);
+    }
+    return val; // "linear": displayed brightness proportional to intensity (amplitude-squared), no curve at all
   }
 
   // The beam's intensity profile in y, at a given offset from the beam's own centre. The
@@ -1673,9 +1704,9 @@
     const { leftMm, rightMm, fwhmMm } = computeFWHM(pattern.xsMm, pattern.IxRaw);
     const fw = Math.max(fwhmMm, 0.002);
     // The yellow ruler snaps exactly to the FWHM crossings, but the x-axis zoom is set much
-    // wider (4x the FWHM) so the surrounding interference fringes stay visible instead of
+    // wider (8x the FWHM) so the surrounding interference fringes stay visible instead of
     // being cropped right at the central peak.
-    state.viewHalfMm = clamp(2*fw, VIEW_MIN_MM, VIEW_MAX_MM);
+    state.viewHalfMm = clamp(4*fw, VIEW_MIN_MM, VIEW_MAX_MM);
     state.caliperMm = [leftMm, rightMm];
     const yFwhm = computeYFWHM();
     if(yFwhm !== null){
@@ -1786,7 +1817,15 @@
     const wallHalfMm = lastPattern.wallHalfMm;
     const [m1,m2] = state.caliperMm;
     const x1 = mmToOverlayX(m1, wallHalfMm), x2 = mmToOverlayX(m2, wallHalfMm);
-    const capY1=30, capY2=400;
+    // In 2D the caliper is just an x-position marker, so a fixed inset from the top/bottom
+    // edges looks cleanest. In 1D it doubles as a measuring aid against the curve itself —
+    // extending it all the way down to the plot's true zero baseline (matching renderLineCanvas's
+    // own baseY = NY-1, i.e. the canvas's bottom edge = overlay y 470) makes it easy to see
+    // exactly when a handle lines up with a null. (This assumes Intensity display, the only
+    // reachable 1D mode right now — Amplitude's zero baseline sits at the vertical centre
+    // instead, so this would need revisiting if Amplitude mode is ever re-enabled.)
+    const capY1 = 30;
+    const capY2 = (state.viewMode === "1D") ? 470 : 400;
     calGroup.appendChild(svgEl("line", {x1,y1:capY1,x2:x1,y2:capY2, class:"caliper-line"}));
     calGroup.appendChild(svgEl("line", {x1:x2,y1:capY1,x2,y2:capY2, class:"caliper-line"}));
     calGroup.appendChild(svgEl("line", {x1,y1:20,x2:x2,y2:20, class:"caliper-span"}));
@@ -2269,7 +2308,7 @@
     // });
     document.querySelectorAll("#scale-switch button").forEach(b=>{
       b.addEventListener("click", ()=>{
-        state.logScale = (b.dataset.scale === "log");
+        state.scaleMode = b.dataset.scale;
         document.querySelectorAll("#scale-switch button").forEach(x=>x.classList.toggle("active", x===b));
         scheduleRender(); // display curve only — doesn't change the underlying distribution
       });
@@ -2310,7 +2349,15 @@
     document.querySelectorAll("#view-mode-switch button").forEach(b=>{
       b.addEventListener("click", ()=>{
         state.viewMode = b.dataset.view;
+        // Each view mode has its own sensible default intensity scale — 2D as a density plot
+        // reads best perceptually; 1D as a line plot (especially for reading off null
+        // positions) reads best as plain linear. Switching view modes resets to that default
+        // even in Advanced, where a manual Log/etc. choice would otherwise be overwritten —
+        // that's deliberate, matching "make Perception default for 2D and Linear default for
+        // 1D" rather than trying to remember a separate preference per mode.
+        state.scaleMode = defaultScaleModeFor(state.viewMode);
         document.querySelectorAll("#view-mode-switch button").forEach(x=>x.classList.toggle("active", x===b));
+        document.querySelectorAll("#scale-switch button").forEach(x=>x.classList.toggle("active", x.dataset.scale === state.scaleMode));
         scheduleRender(); // display-only — doesn't change the underlying distribution
       });
     });
@@ -2367,16 +2414,29 @@
     g("zoom-in").disabled = vh <= VIEW_MIN_MM || state.autoFWHM;
     g("auto-fwhm-toggle").checked = state.autoFWHM;
   }
-  // Wires the +/- zoom buttons (double/halve the x half-range, clamped to VIEW_MIN/MAX_MM) and
-  // the manual "Scale to FWHM" button.
+  // Next step "out" (wider view) from an arbitrary current half-range: the smallest fixed
+  // ZOOM_STEPS value strictly greater than current. For a value already on the grid this is
+  // just the next step up (identical to the old *2 behaviour); for an off-grid value (e.g.
+  // fresh from an FWHM fit) it snaps up to the grid instead of doubling the odd value.
+  function nextZoomOut(current){
+    for(const s of ZOOM_STEPS) if(s > current + 1e-9) return s;
+    return ZOOM_STEPS[ZOOM_STEPS.length-1];
+  }
+  // Same idea "in" (narrower view): the largest ZOOM_STEPS value strictly less than current.
+  function nextZoomIn(current){
+    for(let i=ZOOM_STEPS.length-1; i>=0; i--) if(ZOOM_STEPS[i] < current - 1e-9) return ZOOM_STEPS[i];
+    return ZOOM_STEPS[0];
+  }
+  // Wires the +/- zoom buttons (step through ZOOM_STEPS, snapping onto the grid from
+  // wherever the current half-range happens to be) and the manual "Scale to FWHM" button.
   function wireZoom(){
     g("zoom-in").addEventListener("click", ()=>{
-      state.viewHalfMm = clamp(state.viewHalfMm/2, VIEW_MIN_MM, VIEW_MAX_MM);
+      state.viewHalfMm = clamp(nextZoomIn(state.viewHalfMm), VIEW_MIN_MM, VIEW_MAX_MM);
       updateZoomUI();
       scheduleRender();
     });
     g("zoom-out").addEventListener("click", ()=>{
-      state.viewHalfMm = clamp(state.viewHalfMm*2, VIEW_MIN_MM, VIEW_MAX_MM);
+      state.viewHalfMm = clamp(nextZoomOut(state.viewHalfMm), VIEW_MIN_MM, VIEW_MAX_MM);
       updateZoomUI();
       scheduleRender();
     });
@@ -2463,10 +2523,20 @@
   // Basic mode doesn't just hide the advanced controls — it also forces their values back to
   // the simple defaults, so a setting picked in Advanced can't linger invisibly once you drop
   // back down to Basic.
+  // The sensible default intensity scale for a given view mode — 2D reads best perceptually
+  // (a density plot is trying to mimic what you'd see on a wall), 1D reads best as plain
+  // linear (a line plot's job is precise measurement, e.g. lining up nulls, not resembling a
+  // real-world view). Used both by the View switch's handler and by enforceBasicDefaults, so
+  // this holds regardless of tier — Basic just can't override it manually.
+  function defaultScaleModeFor(viewMode){
+    return viewMode === "1D" ? "linear" : "perception";
+  }
+
   function enforceBasicDefaults(){
     if(state.uiTier !== "basic") return false;
     let changed = false;
-    if(state.logScale){ state.logScale = false; changed = true; }
+    const expectedScale = defaultScaleModeFor(state.viewMode);
+    if(state.scaleMode !== expectedScale){ state.scaleMode = expectedScale; changed = true; }
     if(state.displayMode !== "intensity"){ state.displayMode = "intensity"; changed = true; }
     if(state.illumination !== "gaussian" || state.beamDiameterMm !== 2.0){
       state.illumination = "gaussian"; state.beamDiameterMm = 2.0; changed = true;
@@ -2481,7 +2551,7 @@
   // silently changed those values when entering Basic, since flipping to Basic hides these
   // controls but doesn't otherwise touch their (now possibly stale) highlighted button.
   function syncTierDependentButtons(){
-    document.querySelectorAll("#scale-switch button").forEach(x=>x.classList.toggle("active", x.dataset.scale === (state.logScale?"log":"linear")));
+    document.querySelectorAll("#scale-switch button").forEach(x=>x.classList.toggle("active", x.dataset.scale === state.scaleMode));
     // document.querySelectorAll("#field-switch button").forEach(x=>x.classList.toggle("active", x.dataset.field === state.displayMode)); // Amplitude mode disabled — see above
     document.querySelectorAll("#beam-switch button").forEach(x=>{
       const isPlane = state.illumination === "uniform";
